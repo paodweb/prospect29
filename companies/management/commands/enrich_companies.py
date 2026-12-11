@@ -14,6 +14,10 @@ class Command(BaseCommand):
         parser.add_argument("--limit", type=int, default=None)
 
     def handle(self, *args, **opts):
+        """
+        Usage:
+        docker compose exec web python manage.py enrich_companies
+        """
         qs = Company.objects.all()
         if not opts["all"]:
             qs = qs.filter(embedding__isnull=True)

@@ -19,6 +19,11 @@ class Command(BaseCommand):
         parser.add_argument("--max-pages", type=int, default=None, help="Pour tester sur un petit volume.")
 
     def handle(self, *args, **opts):
+        """
+        Usage:
+        docker compose exec web python manage.py import_companies --departement 29 --effectif-min 10
+        docker compose exec web python manage.py import_companies --naf 10.13A 10.51A --effectif-min 100
+        """
         created = updated = 0
         for data in iter_companies(
             opts["naf"], opts["departement"], opts["effectif_min"], max_pages=opts["max_pages"]
