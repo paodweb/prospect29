@@ -8,6 +8,8 @@ import json
 import unittest
 from unittest import mock
 
+import requests
+
 from django.core.management import call_command
 from django.db import connection
 from django.test import SimpleTestCase, TestCase
@@ -131,9 +133,46 @@ class EnrichmentTests(SimpleTestCase):
         url = enrichment.find_website("INGENIERIE ET DEVELOPPEMENTS (ID3I)", session, alt_names=["ID3I"])
         self.assertEqual(url, "https://www.id3i.fr/")
 
+    def test_find_website_rejects_page_naming_only_its_domain(self):
+        # Page d'hébergeur par défaut ou domaine parqué : elle ne cite que son propre domaine.
+        session = self._fake_session({"https://www.sst.fr/": "<p>sst.fr sst.fr : welcome to the home of sst.fr</p>"})
+        self.assertEqual(enrichment.find_website("SEASIDETECH (SST)", session, alt_names=["SST"]), "")
+
+    def test_find_website_matches_whole_words_only(self):
+        # Le sigle « ate » ne doit pas être trouvé dans « date ».
+        session = self._fake_session({"https://www.ate.fr/": "<p>Mise à jour : date inconnue</p>"})
+        self.assertEqual(enrichment.find_website("ACME TECHNOLOGIES (ATE)", session, alt_names=["ATE"]), "")
+
     def test_find_website_rejects_unrelated_page(self):
         session = self._fake_session({"https://www.id3i.fr/": "<p>Domaine à vendre</p>"})
         self.assertEqual(enrichment.find_website("INGENIERIE ET DEVELOPPEMENTS", session, alt_names=["ID3I"]), "")
+
+
+class TolerantSessionTests(SimpleTestCase):
+    """Certains sites ont un certificat mal configuré (chaîne incomplète, mauvais domaine) :
+    les navigateurs s'en accommodent, Python non. On relit alors la page sans vérification."""
+
+    def test_retries_without_verification_on_ssl_error(self):
+        ok = mock.Mock(status_code=200)
+        with mock.patch.object(requests.Session, "request", side_effect=[requests.exceptions.SSLError("chaîne"), ok]) as req:
+            resp = enrichment._session().get("https://www.horoquartz.fr/", timeout=5)
+        self.assertIs(resp, ok)
+        self.assertEqual(req.call_count, 2)
+        self.assertNotIn("verify", req.call_args_list[0].kwargs)
+        self.assertIs(req.call_args_list[1].kwargs["verify"], False)
+
+    def test_verifies_certificates_by_default(self):
+        with mock.patch.object(requests.Session, "request", return_value=mock.Mock(status_code=200)) as req:
+            enrichment._session().get("https://www.exemple.fr/", timeout=5)
+        self.assertEqual(req.call_count, 1)
+        self.assertNotIn("verify", req.call_args.kwargs)
+
+    def test_other_errors_are_not_retried(self):
+        error = requests.exceptions.ConnectionError("DNS")
+        with mock.patch.object(requests.Session, "request", side_effect=error) as req:
+            with self.assertRaises(requests.exceptions.ConnectionError):
+                enrichment._session().get("https://www.inexistant.fr/", timeout=5)
+        self.assertEqual(req.call_count, 1)
 
 
 class EnrichCompanyTests(TestCase):

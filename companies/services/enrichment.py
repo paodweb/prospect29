@@ -8,11 +8,12 @@ import logging
 import re
 import time
 import unicodedata
+import warnings
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import requests
-from urllib3.exceptions import LocationParseError
+from urllib3.exceptions import InsecureRequestWarning, LocationParseError
 from bs4 import BeautifulSoup
 from django.conf import settings
 from django.utils import timezone
@@ -65,8 +66,26 @@ _TECH_RE = {name: re.compile(pattern, re.I) for name, pattern in TECH_KEYWORDS.i
 LEGAL_FORMS = re.compile(r"\b(sas|sasu|sarl|eurl|sa|sci|scop|sca|snc|selarl|groupe|group|france)\b", re.I)
 
 
+class TolerantSession(requests.Session):
+    """Session qui relit une page sans vérifier le certificat si celui-ci est invalide.
+
+    Certains sites ont un certificat mal configuré (chaîne incomplète, émis pour un autre
+    domaine) : les navigateurs s'en accommodent, Python non. On ne fait que lire des pages
+    publiques, sans rien envoyer de sensible : le risque est acceptable.
+    """
+
+    def request(self, method, url, *args, **kwargs):
+        try:
+            return super().request(method, url, *args, **kwargs)
+        except requests.exceptions.SSLError as exc:
+            log.warning("Certificat invalide pour %s (%s) : lecture sans vérification", url, exc)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", InsecureRequestWarning)
+                return super().request(method, url, *args, **{**kwargs, "verify": False})
+
+
 def _session():
-    s = requests.Session()
+    s = TolerantSession()
     s.headers["User-Agent"] = settings.SCRAPER_USER_AGENT
     s.headers["Accept-Language"] = "fr-FR,fr;q=0.9"
     return s
@@ -121,12 +140,24 @@ def _name_tokens(name):
 
 
 def _page_mentions(page, names):
-    """Vrai si la page cite l'un des noms (ses deux premiers mots significatifs)."""
+    """Vrai si la page cite l'un des noms (ses deux premiers mots significatifs, en mots entiers)."""
+    words = set(page.split())
     for name in names:
         tokens = _name_tokens(name)
-        if tokens and all(tok in page for tok in tokens[:2]):
+        if tokens and all(tok in words for tok in tokens[:2]):
             return True
     return False
+
+
+def _page_text_without_domain(html, url):
+    """Texte de la page, sans son propre nom de domaine.
+
+    Une page d'hébergeur par défaut ou un domaine parqué ne cite que son domaine
+    (« welcome to sst.fr ») : ça ne prouve pas que c'est le site de l'entreprise.
+    """
+    page = _ascii_slug(BeautifulSoup(html[:200_000], "html.parser").get_text(" "), " ")
+    domain = _ascii_slug(urlparse(url).netloc.removeprefix("www."), " ")
+    return re.sub(rf"(?<!\S){re.escape(domain)}(?!\S)", " ", page)
 
 
 def find_website(name, session=None, alt_names=()):
@@ -140,8 +171,7 @@ def find_website(name, session=None, alt_names=()):
             continue
         if resp.status_code != 200 or "html" not in resp.headers.get("Content-Type", ""):
             continue
-        page = _ascii_slug(BeautifulSoup(resp.text[:200_000], "html.parser").get_text(" "), " ")
-        if _page_mentions(page, names):
+        if _page_mentions(_page_text_without_domain(resp.text, resp.url), names):
             return resp.url
     return ""
 

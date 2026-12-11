@@ -20,6 +20,12 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         """
+        Elle trouve le site web.
+        Elle lit le site et les réduit à du texte brut.
+        Elle repère les technologies citées sur le site : Python, Django, Java, Docker…
+        Elle calcule l'embedding, c'est-à-dire un vecteur qui représente le « sens » de la fiche (identité, technologies et texte du site).
+        C'est lui qui permet ensuite de trouver les entreprises les plus proches de ton CV.
+
         Usage:
         docker compose exec web python manage.py enrich_companies
         docker compose exec web python manage.py enrich_companies --retry-websites

@@ -20,6 +20,8 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         """
+        Cette commande ne lit aucun site web : elle ne fournit que l'identité administrative de l'entreprise.
+
         Usage:
         docker compose exec web python manage.py import_companies --departement 29 --effectif-min 10
         docker compose exec web python manage.py import_companies --naf 10.13A 10.51A --effectif-min 100
