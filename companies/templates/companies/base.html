@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% block head %}{% endblock %}
+  <title>{% block title %}Prospect29{% endblock %}</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">
+  <style>
+    .score { font-weight: 700; font-size: 1.4rem; }
+    .score.high { color: #2e7d32; } .score.mid { color: #ef6c00; } .score.low { color: #9e9e9e; }
+    .tags span { display: inline-block; padding: .1rem .5rem; margin: .1rem; border-radius: 1rem;
+                 background: var(--pico-secondary-background); color: var(--pico-secondary-inverse); font-size: .8rem; }
+    .muted { color: var(--pico-muted-color); font-size: .9rem; }
+    pre.message { white-space: pre-wrap; font-family: inherit; }
+    article header h3 { margin-bottom: .2rem; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <nav>
+      <ul><li><a href="{% url 'index' %}"><strong>Prospect29</strong></a></li></ul>
+      <ul><li><a href="{% url 'admin:companies_company_changelist' %}">Entreprises (admin)</a></li></ul>
+    </nav>
+    {% for message in messages %}<p><mark>{{ message }}</mark></p>{% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

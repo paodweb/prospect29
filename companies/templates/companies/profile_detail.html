@@ -1,0 +1,75 @@
+{% extends "companies/base.html" %}
+{% block head %}
+  {% if profile.status == "running" or any_pending %}<meta http-equiv="refresh" content="5">{% endif %}
+{% endblock %}
+{% block title %}{{ profile.title }} · Prospect29{% endblock %}
+{% block content %}
+<hgroup>
+  <h1>{{ profile.title }}</h1>
+  <p>
+    {{ profile.get_status_display }}
+    {% if profile.status == "running" %}
+      : {{ profile.progress_done }}/{{ profile.progress_total }} entreprises notées
+      <progress value="{{ profile.progress_done }}" max="{{ profile.progress_total|default:1 }}"></progress>
+    {% endif %}
+  </p>
+</hgroup>
+
+{% if profile.error %}<p><mark>{{ profile.error }}</mark></p>{% endif %}
+
+<form method="post" action="{% url 'rerun' profile.pk %}">
+  {% csrf_token %}
+  <button class="secondary outline" type="submit">Relancer l'analyse</button>
+</form>
+
+{% for m in matches %}
+<article id="m{{ m.id }}">
+  <header>
+    <div class="grid">
+      <div>
+        <h3>{{ m.company.name }}</h3>
+        <span class="muted">
+          {{ m.company.commune }} · {{ m.company.effectif_label }} salariés · {{ m.company.naf_label|default:m.company.naf }}
+          {% if m.company.website %}· <a href="{{ m.company.website }}" target="_blank" rel="noopener">site</a>{% endif %}
+        </span>
+      </div>
+      <div style="text-align:right">
+        {% if m.score is not None %}
+          <span class="score {% if m.score >= 65 %}high{% elif m.score >= 40 %}mid{% else %}low{% endif %}">{{ m.score }}/100</span><br>
+          <span class="muted">stack {{ m.score_stack }}/40 · secteur {{ m.score_secteur }}/30 · capacité {{ m.score_capacite }}/30</span>
+        {% else %}
+          <span class="muted">{% if m.error %}erreur{% else %}en attente…{% endif %}</span>
+        {% endif %}
+        <br><span class="muted">distance embedding : {{ m.distance|floatformat:3 }}</span>
+      </div>
+    </div>
+  </header>
+
+  {% if m.company.tech_keywords %}
+    <p class="tags">{% for t in m.company.tech_keywords %}<span>{{ t }}</span>{% endfor %}</p>
+  {% endif %}
+
+  {% if m.points_communs %}<p><strong>Points communs :</strong> {{ m.points_communs|join:" · " }}</p>{% endif %}
+  {% if m.reserves %}<p><strong>Réserves :</strong> {{ m.reserves|join:" · " }}</p>{% endif %}
+  {% if m.angle %}<p><strong>Angle :</strong> {{ m.angle }}</p>{% endif %}
+  {% if m.error %}<p><mark>{{ m.error }}</mark></p>{% endif %}
+
+  {% if m.message %}
+    <details open><summary>Message généré</summary><pre class="message">{{ m.message }}</pre></details>
+  {% endif %}
+
+  {% if m.score is not None %}
+  <footer>
+    <form method="post" action="{% url 'generate_message' m.id %}">
+      {% csrf_token %}
+      <button type="submit" class="outline" {% if m.message_pending %}aria-busy="true" disabled{% endif %}>
+        {% if m.message_pending %}Rédaction…{% elif m.message %}Régénérer le message{% else %}Générer le message{% endif %}
+      </button>
+    </form>
+  </footer>
+  {% endif %}
+</article>
+{% empty %}
+  <p>Aucun résultat pour l'instant.</p>
+{% endfor %}
+{% endblock %}

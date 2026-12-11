@@ -1,0 +1,185 @@
+"""Enrichissement : trouver le site de l'entreprise et en extraire du texte utile.
+
+C'est le "Retrieval" du RAG : sans texte riche sur l'entreprise, ni les
+embeddings ni le LLM ne peuvent faire de bon travail.
+"""
+
+import logging
+import re
+import time
+import unicodedata
+from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
+
+import requests
+from bs4 import BeautifulSoup
+from django.conf import settings
+from django.utils import timezone
+
+log = logging.getLogger(__name__)
+
+TIMEOUT = 8
+
+# Pages internes intéressantes à lire en plus de l'accueil
+INTERESTING_LINK = re.compile(
+    r"(a-propos|apropos|about|qui-sommes|societe|entreprise|equipe|team|carriere|career|"
+    r"recrut|jobs|emploi|rejoindre|join|expertise|savoir-faire|services|technolog|realisations|projets)",
+    re.I,
+)
+
+# Mots-clés techniques détectés sur les sites (regex insensibles à la casse)
+TECH_KEYWORDS = {
+    "Python": r"\bpython\b",
+    "Django": r"\bdjango\b",
+    "Flask": r"\bflask\b",
+    "FastAPI": r"\bfastapi\b",
+    "PHP": r"\bphp\b",
+    "Symfony": r"\bsymfony\b",
+    "Laravel": r"\blaravel\b",
+    "JavaScript": r"\bjavascript\b",
+    "TypeScript": r"\btypescript\b",
+    "Vue.js": r"\bvue\.?js\b|\bnuxt",  # pas "vue" seul : mot courant en français
+    "React": r"\breact(\.?js)?\b",
+    "Angular": r"\bangular\b",
+    "Node.js": r"\bnode\.?js\b",
+    "Java": r"\bjava\b(?!script)",
+    "Spring": r"\bspring\s?boot\b",
+    ".NET / C#": r"\.net\b|\bc#",
+    "Go": r"\bgolang\b",
+    "Docker": r"\bdocker\b",
+    "Kubernetes": r"\bkubernetes\b|\bk8s\b",
+    "PostgreSQL": r"\bpostgre(s|sql)\b",
+    "MySQL": r"\bmysql\b|\bmariadb\b",
+    "AWS": r"\baws\b|amazon web services",
+    "Azure": r"\bazure\b",
+    "Linux": r"\blinux\b",
+    "DevOps": r"\bdevops\b",
+    "Odoo": r"\bodoo\b",
+    "WordPress": r"\bwordpress\b",
+    "Drupal": r"\bdrupal\b",
+    "Data / IA": r"\bmachine learning\b|\bintelligence artificielle\b|\bdata scien",
+}
+_TECH_RE = {name: re.compile(pattern, re.I) for name, pattern in TECH_KEYWORDS.items()}
+
+LEGAL_FORMS = re.compile(r"\b(sas|sasu|sarl|eurl|sa|sci|scop|sca|snc|selarl|groupe|group|france)\b", re.I)
+
+
+def _session():
+    s = requests.Session()
+    s.headers["User-Agent"] = settings.SCRAPER_USER_AGENT
+    s.headers["Accept-Language"] = "fr-FR,fr;q=0.9"
+    return s
+
+
+def detect_tech(text):
+    return [name for name, rx in _TECH_RE.items() if rx.search(text or "")]
+
+
+def html_to_text(html):
+    """HTML -> texte lisible, sans menus, scripts ni pied de page."""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "header", "form", "iframe"]):
+        tag.decompose()
+    text = soup.get_text(" ", strip=True)
+    return re.sub(r"\s+", " ", text)
+
+
+def _ascii_slug(name, sep=""):
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    name = LEGAL_FORMS.sub(" ", name.lower())
+    words = re.findall(r"[a-z0-9]+", name)
+    return sep.join(words)
+
+
+def guess_website_candidates(name):
+    """Devine des domaines plausibles à partir du nom. Imparfait : corrige à la main dans l'admin."""
+    slugs = {_ascii_slug(name), _ascii_slug(name, "-")}
+    slugs.discard("")
+    urls = []
+    for slug in slugs:
+        for tld in ("fr", "com", "bzh"):
+            urls.append(f"https://www.{slug}.{tld}/")
+    return urls
+
+
+def _name_tokens(name):
+    return [w for w in _ascii_slug(name, " ").split() if len(w) >= 3]
+
+
+def find_website(name, session=None):
+    """Teste les domaines devinés ; valide si la page mentionne le nom de l'entreprise."""
+    session = session or _session()
+    tokens = _name_tokens(name)
+    for url in guess_website_candidates(name):
+        try:
+            resp = session.get(url, timeout=TIMEOUT, allow_redirects=True)
+        except requests.RequestException:
+            continue
+        if resp.status_code != 200 or "html" not in resp.headers.get("Content-Type", ""):
+            continue
+        page = _ascii_slug(BeautifulSoup(resp.text[:200_000], "html.parser").get_text(" "), " ")
+        if tokens and all(tok in page for tok in tokens[:2]):
+            return resp.url
+    return ""
+
+
+def _robots_allows(url, session):
+    parsed = urlparse(url)
+    robots = RobotFileParser()
+    try:
+        resp = session.get(f"{parsed.scheme}://{parsed.netloc}/robots.txt", timeout=TIMEOUT)
+        if resp.status_code != 200:
+            return True
+        robots.parse(resp.text.splitlines())
+    except requests.RequestException:
+        return True
+    return robots.can_fetch(settings.SCRAPER_USER_AGENT, url)
+
+
+def fetch_site_text(url, session=None, max_pages=4, max_chars=8000, delay=1.0):
+    """Lit l'accueil + quelques pages internes pertinentes (à propos, carrières...)."""
+    session = session or _session()
+    if not _robots_allows(url, session):
+        log.info("robots.txt interdit %s", url)
+        return ""
+
+    resp = session.get(url, timeout=TIMEOUT)
+    resp.raise_for_status()
+    texts = [html_to_text(resp.text)]
+
+    host = urlparse(resp.url).netloc
+    soup = BeautifulSoup(resp.text, "html.parser")
+    links = []
+    for a in soup.find_all("a", href=True):
+        link = urljoin(resp.url, a["href"]).split("#")[0]
+        if urlparse(link).netloc == host and INTERESTING_LINK.search(link) and link not in links:
+            links.append(link)
+
+    for link in links[: max_pages - 1]:
+        time.sleep(delay)  # politesse envers le serveur
+        try:
+            r = session.get(link, timeout=TIMEOUT)
+            if r.status_code == 200 and "html" in r.headers.get("Content-Type", ""):
+                texts.append(html_to_text(r.text))
+        except requests.RequestException:
+            continue
+
+    return "\n\n".join(texts)[:max_chars]
+
+
+def enrich_company(company):
+    """Trouve le site (si besoin), lit son contenu, détecte les technologies."""
+    session = _session()
+    if not company.website and not company.website_checked:
+        company.website = find_website(company.name, session)
+        company.website_checked = True
+
+    if company.website:
+        try:
+            company.site_text = fetch_site_text(company.website, session)
+        except requests.RequestException as exc:
+            log.warning("Échec lecture %s : %s", company.website, exc)
+    company.tech_keywords = detect_tech(company.site_text)
+    company.enriched_at = timezone.now()
+    company.save()
+    return company

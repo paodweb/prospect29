@@ -1,0 +1,37 @@
+{% extends "companies/base.html" %}
+{% load humanize %}
+{% block content %}
+<h1>Candidatures spontanées ciblées</h1>
+
+<p class="muted">
+  Base : {{ stats.total|intcomma }} entreprises ·
+  {{ stats.with_site|intcomma }} avec site web ·
+  {{ stats.with_embedding|intcomma }} avec embedding
+  {% if not stats.with_embedding %}<br><mark>Lance d'abord <code>import_companies</code> puis <code>enrich_companies</code> (voir README).</mark>{% endif %}
+</p>
+
+{% if profiles %}
+<h2>Mes analyses</h2>
+<table>
+  <thead><tr><th>Profil</th><th>Statut</th><th>Avancement</th><th>Créé le</th></tr></thead>
+  <tbody>
+  {% for p in profiles %}
+    <tr>
+      <td><a href="{% url 'profile_detail' p.pk %}">{{ p.title }}</a></td>
+      <td>{{ p.get_status_display }}</td>
+      <td>{{ p.progress_done }}/{{ p.progress_total }}</td>
+      <td>{{ p.created_at|date:"d/m/Y H:i" }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>Nouvelle analyse</h2>
+<form method="post" enctype="multipart/form-data">
+  {% csrf_token %}
+  {{ form.non_field_errors }}
+  {{ form.as_div }}
+  <button type="submit">Lancer l'analyse</button>
+</form>
+{% endblock %}

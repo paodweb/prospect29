@@ -1,0 +1,30 @@
+from django.core.management.base import BaseCommand
+
+from companies.models import Company
+from companies.tasks import enrich_company_task
+
+
+class Command(BaseCommand):
+    help = "Lit le site web des entreprises et calcule leurs embeddings."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--all", action="store_true", help="Retraiter aussi les entreprises déjà enrichies.")
+        parser.add_argument("--skip-web", action="store_true", help="Ne pas lire les sites, recalculer les embeddings seulement.")
+        parser.add_argument("--sync", action="store_true", help="Exécuter ici, sans passer par le worker Celery.")
+        parser.add_argument("--limit", type=int, default=None)
+
+    def handle(self, *args, **opts):
+        qs = Company.objects.all()
+        if not opts["all"]:
+            qs = qs.filter(embedding__isnull=True)
+        ids = list(qs.values_list("id", flat=True)[: opts["limit"]])
+
+        for i, company_id in enumerate(ids, 1):
+            if opts["sync"]:
+                enrich_company_task(company_id, skip_web=opts["skip_web"])
+                self.stdout.write(f"  {i}/{len(ids)}")
+            else:
+                enrich_company_task.delay(company_id, skip_web=opts["skip_web"])
+
+        verb = "traitées" if opts["sync"] else "envoyées au worker Celery"
+        self.stdout.write(self.style.SUCCESS(f"{len(ids)} entreprises {verb}."))
