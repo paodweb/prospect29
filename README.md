@@ -9,7 +9,7 @@ L'outil **n'envoie rien** : tu restes maître de chaque envoi.
 ```
 Import (API Sirene) ─► Enrichissement (sites web) ─► Embedding de chaque entreprise
                                                               │
-CV ─► embedding du CV ─────────────────────────────────────────┤
+CV ─► embedding du CV ────────────────────────────────────────┤
                                                               ▼
 [1] Filtre SQL        département, effectif, codes NAF      gratuit
 [2] Embeddings        les N plus proches (pgvector)         gratuit (modèle local)
