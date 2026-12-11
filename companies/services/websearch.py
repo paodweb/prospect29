@@ -65,28 +65,30 @@ def _prompt(company):
     return "\n".join(lines) + "\n\nQuel est le site web officiel de cette entreprise ?"
 
 
-def _ask_llm(company):
-    """Interroge Claude avec la recherche web ; renvoie le texte de sa réponse finale ('' si refus)."""
-    tool = {
+def _search_tool(company, **extra):
+    """Outil de recherche web de Claude, localisé sur la commune de l'entreprise."""
+    location = {"type": "approximate", "country": "FR", "timezone": "Europe/Paris"}
+    if company.commune:  # l'API refuse une ville vide
+        location["city"] = company.commune
+    return {
         "type": "web_search_20260318",
         "name": "web_search",
         "max_uses": MAX_SEARCHES,
-        "blocked_domains": DIRECTORY_DOMAINS,
-        "user_location": {
-            "type": "approximate",
-            "city": company.commune,
-            "country": "FR",
-            "timezone": "Europe/Paris",
-        },
+        "user_location": location,
+        **extra,
     }
-    messages = [{"role": "user", "content": _prompt(company)}]
+
+
+def _ask_with_search(company, system, prompt, tool, max_tokens=4000, effort="low"):
+    """Interroge Claude avec la recherche web ; renvoie le texte de sa réponse finale ('' si refus)."""
+    messages = [{"role": "user", "content": prompt}]
     client = _client()
     for _ in range(MAX_RESUMES + 1):
         response = client.beta.messages.create(
             model=settings.WEBSEARCH_MODEL,
-            max_tokens=4000,
-            system=SYSTEM,
-            output_config={"effort": "low"},  # tâche simple : peu de réflexion suffit
+            max_tokens=max_tokens,
+            system=system,
+            output_config={"effort": effort},
             # En cas de refus du modèle, l'API relance la requête sur un modèle de repli.
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
@@ -101,10 +103,45 @@ def _ask_llm(company):
         log.warning("Recherche web toujours en pause pour %s : abandon", company.name)
         return ""
 
-    if response.stop_reason == "refusal":
-        log.warning("Recherche web refusée pour %s", company.name)
+    if response.stop_reason in ("refusal", "max_tokens"):
+        log.warning("Recherche web sans réponse exploitable pour %s (%s)", company.name, response.stop_reason)
         return ""
     return "".join(block.text for block in response.content if block.type == "text")
+
+
+def _ask_llm(company):
+    """Demande l'URL du site officiel (annuaires exclus de la recherche). Tâche simple : effort faible."""
+    tool = _search_tool(company, blocked_domains=DIRECTORY_DOMAINS)
+    return _ask_with_search(company, SYSTEM, _prompt(company), tool)
+
+
+DESCRIBE_SYSTEM = (
+    "Tu rédiges des fiches factuelles sur des entreprises françaises pour un développeur "
+    "qui prépare des candidatures spontanées. À partir de recherches web, décris en français, "
+    "en 1 500 caractères au plus : l'activité et les métiers, les clients ou secteurs, les "
+    "technologies et langages utilisés (cités dans les offres d'emploi, par exemple), la présence "
+    "locale (établissement de la commune indiquée) et les recrutements. Si l'entreprise est la "
+    "filiale d'un groupe, les informations sur le groupe sont utiles : précise-le. N'invente "
+    "rien : n'écris que ce que les sources disent. Réponds par le texte de la fiche seul, sans "
+    "titre ni liste de sources. Réponds uniquement INCONNU si tu ne trouves absolument rien, "
+    "ni sur l'entreprise ni sur son groupe."
+)
+
+
+def describe_company(company):
+    """Résumé de l'activité de l'entreprise à partir de la recherche web, ou ''.
+
+    Sert quand son site est illisible (protection anti-robots) ou absent : on ne visite pas
+    le site, on s'appuie sur ce que le moteur de recherche trouve (articles, offres, annuaires).
+    """
+    if not settings.ANTHROPIC_API_KEY:
+        raise llm.LLMError("ANTHROPIC_API_KEY manquante dans .env : recherche web impossible")
+    text = _ask_with_search(
+        company, DESCRIBE_SYSTEM, _prompt(company).rsplit("\n\n", 1)[0] + "\n\nRédige sa fiche.",
+        _search_tool(company), max_tokens=8000,
+        effort="medium",  # en « low », Haiku abandonnait trop vite (INCONNU)
+    ).strip()
+    return "" if not text or text.upper().startswith("INCONNU") else text
 
 
 def _is_directory(url):

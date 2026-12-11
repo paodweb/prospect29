@@ -40,6 +40,12 @@ class Company(models.Model):
     )
     website_checked = models.BooleanField(default=False, help_text="Recherche automatique du site déjà tentée.")
     site_text = models.TextField("texte du site", blank=True)
+    web_summary = models.TextField(
+        "résumé issu de la recherche web",
+        blank=True,
+        help_text="Quand le site est illisible ou absent : résumé de l'activité rédigé par le LLM "
+        "à partir des résultats de recherche web (non vérifié sur le site). Modifiable à la main.",
+    )
     tech_keywords = models.JSONField("technologies détectées", default=list, blank=True)
     enriched_at = models.DateTimeField(null=True, blank=True)
 
@@ -69,9 +75,14 @@ class Company(models.Model):
             f"Effectif : {self.effectif_label} salariés",
         ]
         if self.tech_keywords:
-            parts.append("Technologies mentionnées sur le site : " + ", ".join(self.tech_keywords))
+            parts.append("Technologies mentionnées : " + ", ".join(self.tech_keywords))
         if self.site_text:
             parts.append("Extrait du site web :\n" + self.site_text[:max_chars])
+        elif self.web_summary:
+            parts.append(
+                "Résumé issu d'une recherche web (non vérifié sur le site de l'entreprise) :\n"
+                + self.web_summary[:max_chars]
+            )
         else:
             parts.append("(Aucun site web analysé : informations limitées.)")
         return "\n".join(parts)

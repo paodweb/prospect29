@@ -277,7 +277,8 @@ def website_reliability(url, names, session):
 def enrich_company(company, web_search=False):
     """Trouve le site (si besoin), lit son contenu, détecte les technologies.
 
-    web_search=True : si la devinette échoue, demande au LLM de chercher le site sur le web (payant).
+    web_search=True (payant) : si la devinette échoue, le LLM cherche le site sur le web ;
+    si le site est illisible ou absent, il rédige un résumé de l'activité à partir du web.
     """
     session = _session()
     found_now = False
@@ -304,7 +305,14 @@ def enrich_company(company, web_search=False):
             company.site_text = fetch_site_text(company.website, session)
         except requests.RequestException as exc:
             log.warning("Échec lecture %s : %s", company.website, exc)
-    company.tech_keywords = detect_tech(company.site_text)
+
+    # Site illisible (protection anti-robots) ou absent : résumé par la recherche web (payant).
+    if web_search and not company.site_text and not company.web_summary:
+        from . import websearch
+
+        company.web_summary = websearch.describe_company(company)
+
+    company.tech_keywords = detect_tech(company.site_text or company.web_summary)
     company.enriched_at = timezone.now()
     company.save()
     return company

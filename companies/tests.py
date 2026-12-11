@@ -221,6 +221,30 @@ class WebSearchTests(SimpleTestCase):
         session = self._session({"https://www.autre.fr/": "<p>Une autre entreprise</p>"})
         self.assertEqual(websearch.search_website(self.company, session), "")
 
+    def test_describe_company_returns_summary(self):
+        summary = "Thales Services Numériques développe des logiciels en Java et Kubernetes à Brest."
+        self.client.beta.messages.create.return_value = _llm_response(summary)
+        self.assertEqual(websearch.describe_company(self.company), summary)
+        kwargs = self.client.beta.messages.create.call_args.kwargs
+        self.assertEqual(kwargs["tools"][0]["type"], "web_search_20260318")
+        self.assertIn("384392001", kwargs["messages"][0]["content"])
+        # Effort « low » : Haiku abandonnait trop vite (INCONNU une fois sur deux sur Thales).
+        self.assertEqual(kwargs["output_config"]["effort"], "medium")
+
+    def test_no_empty_city_sent(self):
+        # L'API refuse une ville vide (erreur 400) : sans commune, on n'envoie pas de ville.
+        self.company.commune = ""
+        self.client.beta.messages.create.return_value = _llm_response('{"url": null}')
+        websearch.search_website(self.company, self._session({}))
+        location = self.client.beta.messages.create.call_args.kwargs["tools"][0]["user_location"]
+        self.assertNotIn("city", location)
+        self.assertEqual(location["country"], "FR")
+
+    def test_describe_company_unknown_or_refused(self):
+        for response in (_llm_response("INCONNU"), _llm_response("", stop_reason="refusal")):
+            self.client.beta.messages.create.return_value = response
+            self.assertEqual(websearch.describe_company(self.company), "")
+
     def _check(self, company, url, html):
         self.client.beta.messages.create.return_value = _llm_response(json.dumps({"url": url}))
         return websearch.search_website(company, self._session({url: html}))
@@ -325,21 +349,45 @@ class EnrichCompanyTests(TestCase):
         reliability.assert_not_called()
         self.assertEqual(company.website_reliability, "fiable")
 
+    @mock.patch("companies.services.websearch.describe_company", return_value="Développement Java et Kubernetes.")
+    @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
+    def test_web_summary_when_site_unreadable(self, _fetch, describe):
+        # Site protégé contre les robots (Thales) : rien à lire, on demande un résumé à la recherche web.
+        company = Company.objects.create(
+            siren="1", name="Thales", website="https://www.thalesgroup.com/", website_checked=True, website_reliability="probable"
+        )
+        enrichment.enrich_company(company, web_search=True)
+        company.refresh_from_db()
+        self.assertEqual(company.web_summary, "Développement Java et Kubernetes.")
+        self.assertEqual(company.tech_keywords, ["Java", "Kubernetes"])
+
+    @mock.patch("companies.services.websearch.describe_company")
+    @mock.patch("companies.services.enrichment.fetch_site_text", return_value="Texte du site")
+    def test_no_web_summary_when_site_readable_not_asked_or_already_done(self, fetch, describe):
+        kwargs = {"website": "https://a.fr/", "website_checked": True, "website_reliability": "fiable"}
+        enrichment.enrich_company(Company.objects.create(siren="1", name="A", **kwargs), web_search=True)
+        fetch.return_value = ""
+        enrichment.enrich_company(Company.objects.create(siren="2", name="B", **kwargs))
+        enrichment.enrich_company(Company.objects.create(siren="3", name="C", web_summary="Déjà fait", **kwargs), web_search=True)
+        describe.assert_not_called()
+
+    @mock.patch("companies.services.websearch.describe_company", return_value="")
     @mock.patch("companies.services.enrichment.website_reliability", return_value="fiable")
     @mock.patch("companies.services.websearch.search_website", return_value="https://www.id3i.fr/")
     @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
     @mock.patch("companies.services.enrichment.find_website", return_value="")
-    def test_web_search_when_guessing_fails(self, _find, _fetch, search, _reliability):
+    def test_web_search_when_guessing_fails(self, _find, _fetch, search, _reliability, _describe):
         company = Company.objects.create(siren="1", name="Ingenierie et developpements")
         enrichment.enrich_company(company, web_search=True)
         search.assert_called_once()
         self.assertEqual(company.website, "https://www.id3i.fr/")
 
+    @mock.patch("companies.services.websearch.describe_company", return_value="")
     @mock.patch("companies.services.enrichment.website_reliability", return_value="fiable")
     @mock.patch("companies.services.websearch.search_website")
     @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
     @mock.patch("companies.services.enrichment.find_website", return_value="https://www.trouve.fr/")
-    def test_no_web_search_when_guessing_works_or_not_asked(self, find, _fetch, search, _reliability):
+    def test_no_web_search_when_guessing_works_or_not_asked(self, find, _fetch, search, _reliability, _describe):
         enrichment.enrich_company(Company.objects.create(siren="1", name="A"), web_search=True)
         find.return_value = ""
         enrichment.enrich_company(Company.objects.create(siren="2", name="B"))
@@ -371,6 +419,20 @@ class CompanyAdminTests(TestCase):
         company.commune = "BREST"
         self._save(company, ["commune"])
         self.assertEqual(company.website_reliability, "probable")
+
+
+class ProfileTextTests(SimpleTestCase):
+    def test_web_summary_is_labelled(self):
+        company = Company(name="Thales", web_summary="Logiciels de défense.", tech_keywords=["Java"])
+        text = company.profile_text()
+        self.assertIn("Résumé issu d'une recherche web", text)
+        self.assertIn("Logiciels de défense.", text)
+        self.assertNotIn("Aucun site web analysé", text)
+
+    def test_site_text_preferred(self):
+        company = Company(name="A", site_text="Texte du site", web_summary="Résumé")
+        self.assertIn("Extrait du site web", company.profile_text())
+        self.assertNotIn("Résumé issu", company.profile_text())
 
 
 class EnrichCommandTests(TestCase):
