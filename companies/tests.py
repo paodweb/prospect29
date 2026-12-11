@@ -8,6 +8,7 @@ import json
 import unittest
 from unittest import mock
 
+from django.core.management import call_command
 from django.db import connection
 from django.test import SimpleTestCase, TestCase
 
@@ -37,6 +38,22 @@ class SireneTests(SimpleTestCase):
         self.assertEqual(data["siret"], "12345678900029")
         self.assertEqual(data["effectif_min"], 20)
         self.assertEqual(data["naf_label"], "Programmation informatique")
+
+    def test_parse_without_alt_names(self):
+        self.assertEqual(sirene.parse_result(API_SAMPLE, "29")["alt_names"], [])
+
+    def test_parse_collects_alt_names(self):
+        result = dict(
+            API_SAMPLE,
+            nom_complet="INGENIERIE ET DEVELOPPEMENTS INFORMATIQUE (ID3I)",
+            sigle="ID3I",
+            siege=dict(API_SAMPLE["siege"], liste_enseignes=["BREIZH WEB", "id3i"]),
+            matching_etablissements=[
+                dict(API_SAMPLE["matching_etablissements"][0], nom_commercial="Id3i", liste_enseignes=None)
+            ],
+        )
+        # Sigle, nom commercial et enseignes, sans doublon (casse ignorée)
+        self.assertEqual(sirene.parse_result(result, "29")["alt_names"], ["ID3I", "BREIZH WEB"])
 
     def test_pagination(self):
         pages = [
@@ -71,6 +88,62 @@ class EnrichmentTests(SimpleTestCase):
         urls = enrichment.guess_website_candidates("Océan Numérique SAS")
         self.assertIn("https://www.oceannumerique.fr/", urls)
         self.assertIn("https://www.ocean-numerique.bzh/", urls)
+
+    def test_guess_candidates_uses_alt_names(self):
+        name = "INGENIERIE ET DEVELOPPEMENTS INFORMATIQUE INDUSTRIELLE ET INTERNET (ID3I) (ID3I)"
+        urls = enrichment.guess_website_candidates(name, ["ID3I"])
+        self.assertIn("https://www.id3i.fr/", urls)
+        # Aucun label DNS de plus de 63 caractères
+        for url in urls:
+            self.assertLessEqual(len(url.split("//www.")[1].rsplit(".", 1)[0]), 63)
+
+    def test_guess_candidates_ignores_parentheses(self):
+        urls = enrichment.guess_website_candidates("BREIZH SOFT (BSO)")
+        self.assertIn("https://www.breizhsoft.fr/", urls)
+        self.assertFalse(any("bso" in url for url in urls))
+
+    def test_guess_candidates_no_duplicates_nor_tiny_domains(self):
+        urls = enrichment.guess_website_candidates("Breizh Soft", ["BREIZH SOFT", "AB"])
+        self.assertEqual(len(urls), len(set(urls)))
+        self.assertNotIn("https://www.ab.fr/", urls)
+
+    def _fake_session(self, pages):
+        """Session simulée : `pages` associe une URL à son HTML, les autres URL renvoient 404."""
+
+        def get(url, **kwargs):
+            if url in pages:
+                return mock.Mock(status_code=200, headers={"Content-Type": "text/html"}, text=pages[url], url=url)
+            return mock.Mock(status_code=404, headers={}, text="", url=url)
+
+        return mock.Mock(get=mock.Mock(side_effect=get))
+
+    def test_find_website_with_alt_name(self):
+        session = self._fake_session({"https://www.id3i.fr/": "<p>ID3I, développement logiciel à Brest</p>"})
+        url = enrichment.find_website("INGENIERIE ET DEVELOPPEMENTS (ID3I)", session, alt_names=["ID3I"])
+        self.assertEqual(url, "https://www.id3i.fr/")
+
+    def test_find_website_rejects_unrelated_page(self):
+        session = self._fake_session({"https://www.id3i.fr/": "<p>Domaine à vendre</p>"})
+        self.assertEqual(enrichment.find_website("INGENIERIE ET DEVELOPPEMENTS", session, alt_names=["ID3I"]), "")
+
+
+class EnrichCompanyTests(TestCase):
+    @mock.patch("companies.services.enrichment.find_website", return_value="")
+    def test_passes_alt_names_to_find_website(self, find_website):
+        company = Company.objects.create(siren="1", name="Ingenierie et developpements", alt_names=["ID3I"])
+        enrichment.enrich_company(company)
+        self.assertEqual(find_website.call_args.kwargs["alt_names"], ["ID3I"])
+
+
+class EnrichCommandTests(TestCase):
+    @mock.patch("companies.management.commands.enrich_companies.enrich_company_task")
+    def test_retry_websites(self, task):
+        missing = Company.objects.create(siren="1", name="Sans site", website_checked=True)
+        Company.objects.create(siren="2", name="Avec site", website="https://a.fr/", website_checked=True)
+        call_command("enrich_companies", "--retry-websites", stdout=mock.Mock())
+        self.assertEqual([c.args[0] for c in task.delay.call_args_list], [missing.id])
+        missing.refresh_from_db()
+        self.assertFalse(missing.website_checked)
 
 
 class LLMParsingTests(SimpleTestCase):

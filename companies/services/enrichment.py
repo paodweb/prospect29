@@ -12,6 +12,7 @@ from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import requests
+from urllib3.exceptions import LocationParseError
 from bs4 import BeautifulSoup
 from django.conf import settings
 from django.utils import timezone
@@ -91,34 +92,56 @@ def _ascii_slug(name, sep=""):
     return sep.join(words)
 
 
-def guess_website_candidates(name):
-    """Devine des domaines plausibles à partir du nom. Imparfait : corrige à la main dans l'admin."""
-    slugs = {_ascii_slug(name), _ascii_slug(name, "-")}
-    slugs.discard("")
+def _without_parentheses(name):
+    """`nom_complet` répète souvent le sigle entre parenthèses : « NOM LONG (ID3I) (ID3I) »."""
+    return re.sub(r"\([^)]*\)", " ", name)
+
+
+def guess_website_candidates(name, alt_names=()):
+    """Devine des domaines plausibles à partir du nom et des autres noms (sigle, enseignes).
+
+    Imparfait : corrige à la main dans l'admin.
+    """
     urls = []
-    for slug in slugs:
-        for tld in ("fr", "com", "bzh"):
-            urls.append(f"https://www.{slug}.{tld}/")
+    seen = set()
+    for candidate in [name, *alt_names]:
+        candidate = _without_parentheses(candidate)
+        for slug in (_ascii_slug(candidate), _ascii_slug(candidate, "-")):
+            # Un label DNS fait 63 caractères max ; en dessous de 3, trop ambigu.
+            if slug in seen or not 3 <= len(slug) <= 63:
+                continue
+            seen.add(slug)
+            for tld in ("fr", "com", "bzh"):
+                urls.append(f"https://www.{slug}.{tld}/")
     return urls
 
 
 def _name_tokens(name):
-    return [w for w in _ascii_slug(name, " ").split() if len(w) >= 3]
+    return [w for w in _ascii_slug(_without_parentheses(name), " ").split() if len(w) >= 3]
 
 
-def find_website(name, session=None):
-    """Teste les domaines devinés ; valide si la page mentionne le nom de l'entreprise."""
+def _page_mentions(page, names):
+    """Vrai si la page cite l'un des noms (ses deux premiers mots significatifs)."""
+    for name in names:
+        tokens = _name_tokens(name)
+        if tokens and all(tok in page for tok in tokens[:2]):
+            return True
+    return False
+
+
+def find_website(name, session=None, alt_names=()):
+    """Teste les domaines devinés ; valide si la page mentionne le nom ou un autre nom de l'entreprise."""
     session = session or _session()
-    tokens = _name_tokens(name)
-    for url in guess_website_candidates(name):
+    names = [name, *alt_names]
+    for url in guess_website_candidates(name, alt_names):
         try:
             resp = session.get(url, timeout=TIMEOUT, allow_redirects=True)
-        except requests.RequestException:
+        except (requests.RequestException, LocationParseError):
             continue
         if resp.status_code != 200 or "html" not in resp.headers.get("Content-Type", ""):
             continue
         page = _ascii_slug(BeautifulSoup(resp.text[:200_000], "html.parser").get_text(" "), " ")
-        if tokens and all(tok in page for tok in tokens[:2]):
+        if _page_mentions(page, names):
             return resp.url
     return ""
 
@@ -171,7 +194,7 @@ def enrich_company(company):
     """Trouve le site (si besoin), lit son contenu, détecte les technologies."""
     session = _session()
     if not company.website and not company.website_checked:
-        company.website = find_website(company.name, session)
+        company.website = find_website(company.name, session, alt_names=company.alt_names)
         company.website_checked = True
 
     if company.website:

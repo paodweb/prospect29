@@ -19,6 +19,9 @@ class Company(models.Model):
     code_postal = models.CharField(max_length=5, blank=True)
     commune = models.CharField(max_length=255, blank=True)
     adresse = models.CharField(max_length=500, blank=True)
+    alt_names = models.JSONField(
+        "autres noms", default=list, blank=True, help_text="Sigle, nom commercial, enseignes : aident à deviner le site."
+    )
 
     # --- Enrichissement web ---
     website = models.URLField("site web", blank=True, help_text="Modifiable à la main si la détection automatique échoue.")

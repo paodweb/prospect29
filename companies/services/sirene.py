@@ -63,15 +63,33 @@ def _pick_etablissement(result, departement):
     return result.get("siege") or {}
 
 
+def _alt_names(result, etab, name):
+    """Sigle, noms commerciaux et enseignes, sans doublon ni répétition du nom principal."""
+    candidates = [result.get("sigle")]
+    for e in (etab, result.get("siege") or {}):
+        candidates.append(e.get("nom_commercial"))
+        candidates.extend(e.get("liste_enseignes") or [])
+    seen = {name.lower()}
+    names = []
+    for candidate in candidates:
+        candidate = (candidate or "").strip()
+        if candidate and candidate.lower() not in seen:
+            seen.add(candidate.lower())
+            names.append(candidate)
+    return names
+
+
 def parse_result(result, departement):
     """Transforme un résultat JSON de l'API en dict prêt pour Company."""
     etab = _pick_etablissement(result, departement)
     naf = result.get("activite_principale") or etab.get("activite_principale") or ""
     tranche = result.get("tranche_effectif_salarie") or etab.get("tranche_effectif_salarie") or ""
+    name = (result.get("nom_complet") or result.get("nom_raison_sociale") or "").strip()[:255]
     return {
         "siren": result["siren"],
         "siret": etab.get("siret") or "",
-        "name": (result.get("nom_complet") or result.get("nom_raison_sociale") or "").strip()[:255],
+        "name": name,
+        "alt_names": _alt_names(result, etab, name),
         "naf": naf,
         "naf_label": NAF_NUMERIQUE.get(naf, ""),
         "effectif_tranche": tranche,

@@ -12,14 +12,23 @@ class Command(BaseCommand):
         parser.add_argument("--skip-web", action="store_true", help="Ne pas lire les sites, recalculer les embeddings seulement.")
         parser.add_argument("--sync", action="store_true", help="Exécuter ici, sans passer par le worker Celery.")
         parser.add_argument("--limit", type=int, default=None)
+        parser.add_argument(
+            "--retry-websites",
+            action="store_true",
+            help="Relancer la recherche du site pour les entreprises qui n'en ont pas (après un nouvel import).",
+        )
 
     def handle(self, *args, **opts):
         """
         Usage:
         docker compose exec web python manage.py enrich_companies
+        docker compose exec web python manage.py enrich_companies --retry-websites
         """
         qs = Company.objects.all()
-        if not opts["all"]:
+        if opts["retry_websites"]:
+            qs = qs.filter(website="")
+            qs.update(website_checked=False)
+        elif not opts["all"]:
             qs = qs.filter(embedding__isnull=True)
         ids = list(qs.values_list("id", flat=True)[: opts["limit"]])
 
