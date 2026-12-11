@@ -17,7 +17,7 @@ from django.test import SimpleTestCase, TestCase
 from config import celery_app
 
 from .models import CandidateProfile, Company, Match
-from .services import enrichment, llm, scoring, sirene
+from .services import enrichment, llm, scoring, sirene, websearch
 
 API_SAMPLE = {
     "siren": "123456789",
@@ -175,12 +175,96 @@ class TolerantSessionTests(SimpleTestCase):
         self.assertEqual(req.call_count, 1)
 
 
+def _llm_response(text, stop_reason="end_turn"):
+    """Réponse simulée de l'API Claude : un bloc texte final."""
+    return mock.Mock(stop_reason=stop_reason, content=[mock.Mock(type="text", text=text)])
+
+
+@mock.patch("companies.services.websearch.settings.ANTHROPIC_API_KEY", "test-key")
+class WebSearchTests(SimpleTestCase):
+    """Recherche du site par le LLM avec l'outil de recherche web (API simulée, aucun appel réel)."""
+
+    def setUp(self):
+        self.company = Company(siren="384392001", name="INGENIERIE ET DEVELOPPEMENTS (ID3I)", alt_names=["ID3I"], commune="BREST")
+        self.client = mock.Mock()
+        patcher = mock.patch("companies.services.websearch._client", return_value=self.client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _session(self, pages):
+        return EnrichmentTests._fake_session(self, pages)
+
+    def test_returns_verified_url(self):
+        self.client.beta.messages.create.return_value = _llm_response('{"url": "https://www.id3i.fr/"}')
+        session = self._session({"https://www.id3i.fr/": "<p>ID3I, développement logiciel à Brest</p>"})
+        self.assertEqual(websearch.search_website(self.company, session), "https://www.id3i.fr/")
+
+    def test_request_uses_web_search_tool_localized(self):
+        self.client.beta.messages.create.return_value = _llm_response('{"url": null}')
+        websearch.search_website(self.company, self._session({}))
+        kwargs = self.client.beta.messages.create.call_args.kwargs
+        tool = kwargs["tools"][0]
+        self.assertEqual(tool["type"], "web_search_20260318")
+        self.assertEqual(tool["max_uses"], 3)
+        self.assertEqual(tool["user_location"]["city"], "BREST")
+        self.assertEqual(tool["user_location"]["country"], "FR")
+        prompt = kwargs["messages"][0]["content"]
+        self.assertIn("384392001", prompt)
+        self.assertIn("ID3I", prompt)
+
+    def test_no_url_found(self):
+        self.client.beta.messages.create.return_value = _llm_response('{"url": null}')
+        self.assertEqual(websearch.search_website(self.company, self._session({})), "")
+
+    def test_rejects_page_without_company_name(self):
+        self.client.beta.messages.create.return_value = _llm_response('{"url": "https://www.autre.fr/"}')
+        session = self._session({"https://www.autre.fr/": "<p>Une autre entreprise</p>"})
+        self.assertEqual(websearch.search_website(self.company, session), "")
+
+    def test_rejects_company_directories(self):
+        self.client.beta.messages.create.return_value = _llm_response('{"url": "https://www.societe.com/societe/id3i-384392001.html"}')
+        session = self._session({"https://www.societe.com/societe/id3i-384392001.html": "<p>ID3I à Brest</p>"})
+        self.assertEqual(websearch.search_website(self.company, session), "")
+        session.get.assert_not_called()
+
+    def test_resumes_paused_turn(self):
+        paused = _llm_response("", stop_reason="pause_turn")
+        self.client.beta.messages.create.side_effect = [paused, _llm_response('{"url": "https://www.id3i.fr/"}')]
+        session = self._session({"https://www.id3i.fr/": "<p>ID3I</p>"})
+        self.assertEqual(websearch.search_website(self.company, session), "https://www.id3i.fr/")
+        second = self.client.beta.messages.create.call_args_list[1].kwargs["messages"]
+        self.assertEqual(second[-1], {"role": "assistant", "content": paused.content})
+
+    def test_refusal_or_invalid_answer_gives_empty(self):
+        for response in (_llm_response("", stop_reason="refusal"), _llm_response("je ne sais pas")):
+            self.client.beta.messages.create.return_value = response
+            self.assertEqual(websearch.search_website(self.company, self._session({})), "")
+
+
 class EnrichCompanyTests(TestCase):
     @mock.patch("companies.services.enrichment.find_website", return_value="")
     def test_passes_alt_names_to_find_website(self, find_website):
         company = Company.objects.create(siren="1", name="Ingenierie et developpements", alt_names=["ID3I"])
         enrichment.enrich_company(company)
         self.assertEqual(find_website.call_args.kwargs["alt_names"], ["ID3I"])
+
+    @mock.patch("companies.services.websearch.search_website", return_value="https://www.id3i.fr/")
+    @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
+    @mock.patch("companies.services.enrichment.find_website", return_value="")
+    def test_web_search_when_guessing_fails(self, _find, _fetch, search):
+        company = Company.objects.create(siren="1", name="Ingenierie et developpements")
+        enrichment.enrich_company(company, web_search=True)
+        search.assert_called_once()
+        self.assertEqual(company.website, "https://www.id3i.fr/")
+
+    @mock.patch("companies.services.websearch.search_website")
+    @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
+    @mock.patch("companies.services.enrichment.find_website", return_value="https://www.trouve.fr/")
+    def test_no_web_search_when_guessing_works_or_not_asked(self, find, _fetch, search):
+        enrichment.enrich_company(Company.objects.create(siren="1", name="A"), web_search=True)
+        find.return_value = ""
+        enrichment.enrich_company(Company.objects.create(siren="2", name="B"))
+        search.assert_not_called()
 
 
 class EnrichCommandTests(TestCase):
@@ -192,6 +276,12 @@ class EnrichCommandTests(TestCase):
         self.assertEqual([c.args[0] for c in task.delay.call_args_list], [missing.id])
         missing.refresh_from_db()
         self.assertFalse(missing.website_checked)
+
+    @mock.patch("companies.management.commands.enrich_companies.enrich_company_task")
+    def test_web_search_option(self, task):
+        Company.objects.create(siren="1", name="Sans site", website_checked=True)
+        call_command("enrich_companies", "--retry-websites", "--web-search", stdout=mock.Mock())
+        self.assertTrue(task.delay.call_args.kwargs["web_search"])
 
 
 class LLMParsingTests(SimpleTestCase):

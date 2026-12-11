@@ -14,11 +14,11 @@ log = logging.getLogger(__name__)
 
 
 @shared_task
-def enrich_company_task(company_id, skip_web=False):
+def enrich_company_task(company_id, skip_web=False, web_search=False):
     """Lit le site de l'entreprise puis calcule son embedding."""
     company = Company.objects.get(pk=company_id)
     if not skip_web:
-        enrichment.enrich_company(company)
+        enrichment.enrich_company(company, web_search=web_search)
     company.embedding = embeddings.embed_passage(company.profile_text())
     company.save(update_fields=["embedding", "updated_at"])
 

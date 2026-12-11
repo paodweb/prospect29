@@ -220,11 +220,18 @@ def fetch_site_text(url, session=None, max_pages=4, max_chars=8000, delay=1.0):
     return "\n\n".join(texts)[:max_chars]
 
 
-def enrich_company(company):
-    """Trouve le site (si besoin), lit son contenu, détecte les technologies."""
+def enrich_company(company, web_search=False):
+    """Trouve le site (si besoin), lit son contenu, détecte les technologies.
+
+    web_search=True : si la devinette échoue, demande au LLM de chercher le site sur le web (payant).
+    """
     session = _session()
     if not company.website and not company.website_checked:
         company.website = find_website(company.name, session, alt_names=company.alt_names)
+        if not company.website and web_search:
+            from . import websearch  # import local : websearch importe déjà ce module
+
+            company.website = websearch.search_website(company, session)
         company.website_checked = True
 
     if company.website:

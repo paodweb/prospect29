@@ -86,6 +86,9 @@ LLM_MODEL = os.environ.get("LLM_MODEL") or {
     "mistral": "mistral-small-latest",
 }.get(LLM_PROVIDER, "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+# Recherche du site par le LLM (enrich_companies --web-search) : toujours via Claude,
+# quel que soit LLM_PROVIDER, car elle utilise l'outil de recherche web de l'API Claude.
+WEBSEARCH_MODEL = os.environ.get("WEBSEARCH_MODEL") or "claude-opus-5-5"
 MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "")
 
 # --- Embeddings --------------------------------------------------------

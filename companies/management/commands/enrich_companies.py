@@ -17,6 +17,11 @@ class Command(BaseCommand):
             action="store_true",
             help="Relancer la recherche du site pour les entreprises qui n'en ont pas (après un nouvel import).",
         )
+        parser.add_argument(
+            "--web-search",
+            action="store_true",
+            help="Si la devinette échoue, chercher le site avec le LLM et la recherche web (payant).",
+        )
 
     def handle(self, *args, **opts):
         """
@@ -29,6 +34,7 @@ class Command(BaseCommand):
         Usage:
         docker compose exec web python manage.py enrich_companies
         docker compose exec web python manage.py enrich_companies --retry-websites
+        docker compose exec web python manage.py enrich_companies --retry-websites --web-search
         """
         qs = Company.objects.all()
         if opts["retry_websites"]:
@@ -38,12 +44,13 @@ class Command(BaseCommand):
             qs = qs.filter(embedding__isnull=True)
         ids = list(qs.values_list("id", flat=True)[: opts["limit"]])
 
+        task_kwargs = {"skip_web": opts["skip_web"], "web_search": opts["web_search"]}
         for i, company_id in enumerate(ids, 1):
             if opts["sync"]:
-                enrich_company_task(company_id, skip_web=opts["skip_web"])
+                enrich_company_task(company_id, **task_kwargs)
                 self.stdout.write(f"  {i}/{len(ids)}")
             else:
-                enrich_company_task.delay(company_id, skip_web=opts["skip_web"])
+                enrich_company_task.delay(company_id, **task_kwargs)
 
         verb = "traitées" if opts["sync"] else "envoyées au worker Celery"
         self.stdout.write(self.style.SUCCESS(f"{len(ids)} entreprises {verb}."))
