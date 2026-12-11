@@ -15,7 +15,10 @@ class LLMError(Exception):
 
 
 def complete(prompt, system=None, max_tokens=800, temperature=0.2):
-    """Envoie le prompt au LLM et renvoie sa réponse en texte brut."""
+    """Envoie le prompt au LLM et renvoie sa réponse en texte brut.
+
+    `temperature` (créativité : basse = réponses stables) n'est utilisée que par Mistral.
+    """
     provider = settings.LLM_PROVIDER
 
     if provider == "anthropic":
@@ -25,17 +28,23 @@ def complete(prompt, system=None, max_tokens=800, temperature=0.2):
             raise LLMError("ANTHROPIC_API_KEY manquante dans .env")
         client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
         kwargs = {"system": system} if system else {}
+        # Pas de `temperature` : les modèles Claude récents la règlent eux-mêmes
+        # et le SDK anthropic ne l'accepte plus.
         msg = client.messages.create(
             model=settings.LLM_MODEL,
             max_tokens=max_tokens,
-            temperature=temperature,
             messages=[{"role": "user", "content": prompt}],
             **kwargs,
         )
+        if msg.stop_reason == "max_tokens":
+            raise LLMError(f"Réponse coupée : la limite de {max_tokens} tokens est atteinte (réflexion du modèle comprise)")
         return "".join(block.text for block in msg.content if block.type == "text")
 
     if provider == "mistral":
-        from mistralai import Mistral
+        try:
+            from mistralai.client import Mistral  # mistralai >= 3
+        except ImportError:
+            from mistralai import Mistral  # versions antérieures
 
         if not settings.MISTRAL_API_KEY:
             raise LLMError("MISTRAL_API_KEY manquante dans .env")

@@ -82,6 +82,12 @@ class MessageResult(BaseModel):
     corps: str
 
 
+# Plafond de longueur de réponse. Les modèles Claude récents (Haiku 5.5) réfléchissent avant
+# de répondre, et cette réflexion compte dans le plafond : trop bas, il ne reste rien pour
+# la réponse. C'est un plafond, pas une dépense : seuls les tokens produits sont facturés.
+MAX_TOKENS = 4000
+
+
 def _ask_json(prompt, model_cls, max_tokens, attempts=2):
     """Appelle le LLM et valide sa réponse. En cas d'échec, renvoie l'erreur au LLM pour qu'il corrige."""
     last_error = None
@@ -101,7 +107,7 @@ def _ask_json(prompt, model_cls, max_tokens, attempts=2):
 
 def score_company(cv_text, company):
     prompt = SCORE_PROMPT.format(cv=cv_text[:6000], company=company.profile_text())
-    return _ask_json(prompt, ScoreResult, max_tokens=600)
+    return _ask_json(prompt, ScoreResult, max_tokens=MAX_TOKENS)
 
 
 def generate_message(cv_text, company, match):
@@ -111,5 +117,5 @@ def generate_message(cv_text, company, match):
         points=", ".join(match.points_communs) or "non précisés",
         angle=match.angle or "non précisé",
     )
-    result = _ask_json(prompt, MessageResult, max_tokens=900)
+    result = _ask_json(prompt, MessageResult, max_tokens=MAX_TOKENS)
     return f"Objet : {result.objet}\n\n{result.corps}"

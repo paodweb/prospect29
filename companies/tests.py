@@ -293,6 +293,38 @@ class LLMParsingTests(SimpleTestCase):
             llm.extract_json("pas de json")
 
 
+class LLMCompleteTests(SimpleTestCase):
+    """Appel au LLM : API simulée, aucun appel réel."""
+
+    @mock.patch("companies.services.llm.settings", LLM_PROVIDER="anthropic", LLM_MODEL="claude-haiku-5-5", ANTHROPIC_API_KEY="k")
+    @mock.patch("anthropic.Anthropic")
+    def test_anthropic_without_temperature(self, client_cls, _settings):
+        # Le SDK anthropic récent ne connaît plus `temperature` : l'appel échouait avant même de partir.
+        create = client_cls.return_value.messages.create
+        create.return_value = mock.Mock(content=[mock.Mock(type="text", text="OK")])
+        self.assertEqual(llm.complete("Bonjour", system="sys"), "OK")
+        self.assertNotIn("temperature", create.call_args.kwargs)
+        self.assertEqual(create.call_args.kwargs["system"], "sys")
+
+    @mock.patch("companies.services.llm.settings", LLM_PROVIDER="anthropic", LLM_MODEL="claude-haiku-5-5", ANTHROPIC_API_KEY="k")
+    @mock.patch("anthropic.Anthropic")
+    def test_anthropic_truncated_answer_is_explicit(self, client_cls, _settings):
+        # La réflexion du modèle a épuisé max_tokens : pas de texte, on le dit clairement.
+        client_cls.return_value.messages.create.return_value = mock.Mock(
+            stop_reason="max_tokens", content=[mock.Mock(type="thinking")]
+        )
+        with self.assertRaisesRegex(llm.LLMError, "coupée"):
+            llm.complete("Bonjour")
+
+    @mock.patch("companies.services.llm.settings", LLM_PROVIDER="mistral", LLM_MODEL="mistral-small-latest", MISTRAL_API_KEY="k")
+    @mock.patch("mistralai.client.Mistral")
+    def test_mistral_keeps_temperature(self, client_cls, _settings):
+        complete = client_cls.return_value.chat.complete
+        complete.return_value = mock.Mock(choices=[mock.Mock(message=mock.Mock(content="OK"))])
+        self.assertEqual(llm.complete("Bonjour", temperature=0.2), "OK")
+        self.assertEqual(complete.call_args.kwargs["temperature"], 0.2)
+
+
 VALID_SCORE = {
     "stack": 35,
     "secteur": 20,
@@ -306,6 +338,12 @@ VALID_SCORE = {
 class ScoringTests(TestCase):
     def setUp(self):
         self.company = Company.objects.create(siren="1", name="Breizh Soft", naf="62.01Z", site_text="Python Django")
+
+    @mock.patch("companies.services.llm.complete", return_value=json.dumps(VALID_SCORE))
+    def test_leaves_room_for_model_thinking(self, complete):
+        # Haiku 5.5 réfléchit avant de répondre, et sa réflexion compte dans max_tokens.
+        scoring.score_company("CV", self.company)
+        self.assertGreaterEqual(complete.call_args.kwargs["max_tokens"], 4000)
 
     @mock.patch("companies.services.llm.complete", return_value=json.dumps(VALID_SCORE))
     def test_score_total_is_sum(self, _):
