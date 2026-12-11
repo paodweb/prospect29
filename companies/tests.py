@@ -12,6 +12,8 @@ from django.core.management import call_command
 from django.db import connection
 from django.test import SimpleTestCase, TestCase
 
+from config import celery_app
+
 from .models import CandidateProfile, Company, Match
 from .services import enrichment, llm, scoring, sirene
 
@@ -25,6 +27,13 @@ API_SAMPLE = {
         {"siret": "12345678900029", "code_postal": "29200", "libelle_commune": "BREST", "adresse": "1 RUE X 29200 BREST"}
     ],
 }
+
+
+class TestSettingsTests(SimpleTestCase):
+    def test_celery_is_eager_during_tests(self):
+        # Garde-fou : aucune tâche ne doit partir vers le vrai Redis / le vrai worker.
+        self.assertTrue(celery_app.conf.task_always_eager)
+        self.assertTrue(celery_app.conf.task_eager_propagates)
 
 
 class SireneTests(SimpleTestCase):
