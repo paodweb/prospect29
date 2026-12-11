@@ -4,8 +4,9 @@ Dernier recours quand la devinette du domaine (enrichment.find_website) échoue.
 Payant : 10 $ pour 1 000 recherches + les tokens. D'où max_uses et l'option
 explicite --web-search de enrich_companies.
 
-L'URL proposée par le LLM n'est pas crue sur parole : elle doit passer la même
-vérification que la devinette (la page doit citer le nom de l'entreprise).
+L'URL proposée par le LLM n'est pas crue sur parole : la page doit citer le nom de
+l'entreprise (même vérification que la devinette), ou son domaine doit porter le mot
+distinctif du nom (capgemini.com pour CAPGEMINI TECHNOLOGY SERVICES).
 """
 
 import logging
@@ -132,8 +133,9 @@ def search_website(company, session=None):
         return ""
     if resp.status_code != 200 or "html" not in resp.headers.get("Content-Type", ""):
         return ""
+    names = [company.name, *company.alt_names]
     page = enrichment._page_text_without_domain(resp.text, resp.url)
-    if not enrichment._page_mentions(page, [company.name, *company.alt_names]):
+    if not (enrichment._page_mentions(page, names) or enrichment._domain_matches(resp.url, names)):
         log.info("Site proposé par le LLM rejeté (nom absent de la page) : %s", url)
         return ""
     return resp.url

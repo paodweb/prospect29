@@ -6,13 +6,19 @@ from .tasks import enrich_company_task
 
 @admin.register(Company)
 class CompanyAdmin(admin.ModelAdmin):
-    list_display = ("name", "commune", "naf", "effectif_tranche", "website", "has_embedding", "enriched_at")
-    list_filter = ("naf", "effectif_tranche", "website_checked")
+    list_display = ("name", "commune", "naf", "effectif_tranche", "website", "website_reliability", "has_embedding", "enriched_at")
+    list_filter = ("website_reliability", "naf", "effectif_tranche", "website_checked")
     search_fields = ("name", "siren", "commune", "site_text")
     list_editable = ("website",)  # corriger un site mal détecté directement dans la liste
     readonly_fields = ("tech_keywords", "enriched_at", "created_at", "updated_at")
     exclude = ("embedding",)
     actions = ["enrich", "re_embed"]
+
+    def save_model(self, request, obj, form, change):
+        # Un site saisi ou corrigé à la main a été vérifié par l'utilisateur : il est fiable.
+        if "website" in form.changed_data:
+            obj.website_reliability = Company.Reliability.FIABLE if obj.website else ""
+        super().save_model(request, obj, form, change)
 
     @admin.display(boolean=True, description="embedding")
     def has_embedding(self, obj):

@@ -23,8 +23,21 @@ class Company(models.Model):
         "autres noms", default=list, blank=True, help_text="Sigle, nom commercial, enseignes : aident à deviner le site."
     )
 
+    class Reliability(models.TextChoices):
+        FIABLE = "fiable", "Fiable"  # la page cite le nom, ou site saisi à la main
+        PROBABLE = "probable", "Probable"  # le domaine porte la marque, mais la page ne cite pas le nom
+        A_VERIFIER = "a_verifier", "À vérifier"  # ni l'un ni l'autre, ou site illisible
+
     # --- Enrichissement web ---
     website = models.URLField("site web", blank=True, help_text="Modifiable à la main si la détection automatique échoue.")
+    website_reliability = models.CharField(
+        "fiabilité du site",
+        max_length=10,
+        choices=Reliability.choices,
+        blank=True,
+        db_index=True,
+        help_text="Calculée à la lecture du site. Un site saisi à la main est considéré comme fiable.",
+    )
     website_checked = models.BooleanField(default=False, help_text="Recherche automatique du site déjà tentée.")
     site_text = models.TextField("texte du site", blank=True)
     tech_keywords = models.JSONField("technologies détectées", default=list, blank=True)

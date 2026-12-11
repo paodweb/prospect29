@@ -221,6 +221,31 @@ class WebSearchTests(SimpleTestCase):
         session = self._session({"https://www.autre.fr/": "<p>Une autre entreprise</p>"})
         self.assertEqual(websearch.search_website(self.company, session), "")
 
+    def _check(self, company, url, html):
+        self.client.beta.messages.create.return_value = _llm_response(json.dumps({"url": url}))
+        return websearch.search_website(company, self._session({url: html}))
+
+    def test_accepts_domain_with_distinctive_word(self):
+        # capgemini.com ne cite pas « CAPGEMINI TECHNOLOGY SERVICES » tel quel, mais c'est bien son site.
+        company = Company(siren="1", name="CAPGEMINI TECHNOLOGY SERVICES", commune="BREST")
+        url = "https://www.capgemini.com/fr-fr/"
+        self.assertEqual(self._check(company, url, "<p>Get the future you want</p>"), url)
+
+    def test_distinctive_word_skips_generic_words(self):
+        # « COMPAGNIE » est générique : le mot distinctif est « IBM ».
+        company = Company(siren="1", name="COMPAGNIE IBM FRANCE (CIE IBM FRANCE)", alt_names=["CIE IBM FRANCE"], commune="BREST")
+        url = "https://www.ibm.com/fr-fr"
+        self.assertEqual(self._check(company, url, "<p>Welcome</p>"), url)
+
+    def test_generic_words_in_domain_are_not_enough(self):
+        company = Company(siren="1", name="INFORMATIQUE SERVICES", commune="BREST")
+        self.assertEqual(self._check(company, "https://www.informatique-services.fr/", "<p>Autre</p>"), "")
+
+    def test_short_word_must_be_a_whole_domain_part(self):
+        # « abc » ne doit pas être trouvé dans « abcdef ».
+        company = Company(siren="1", name="ABC CONSEIL", commune="BREST")
+        self.assertEqual(self._check(company, "https://www.abcdef.fr/", "<p>Autre</p>"), "")
+
     def test_rejects_company_directories(self):
         self.client.beta.messages.create.return_value = _llm_response('{"url": "https://www.societe.com/societe/id3i-384392001.html"}')
         session = self._session({"https://www.societe.com/societe/id3i-384392001.html": "<p>ID3I à Brest</p>"})
@@ -241,6 +266,30 @@ class WebSearchTests(SimpleTestCase):
             self.assertEqual(websearch.search_website(self.company, self._session({})), "")
 
 
+class WebsiteReliabilityTests(SimpleTestCase):
+    """Fiabilité d'un site : fiable (nom sur la page) / probable (marque dans le domaine) / à vérifier."""
+
+    def _level(self, url, pages, name="CAPGEMINI TECHNOLOGY SERVICES", alt_names=()):
+        session = EnrichmentTests._fake_session(self, pages)
+        return enrichment.website_reliability(url, [name, *alt_names], session)
+
+    def test_page_names_company(self):
+        url = "https://www.capgemini.com/"
+        self.assertEqual(self._level(url, {url: "<p>Capgemini Technology Services à Brest</p>"}), Company.Reliability.FIABLE)
+
+    def test_brand_in_domain(self):
+        url = "https://www.capgemini.com/"
+        self.assertEqual(self._level(url, {url: "<p>Get the future you want</p>"}), Company.Reliability.PROBABLE)
+
+    def test_unrelated_page(self):
+        url = "https://www.boutique-en-ligne.fr/"
+        level = self._level(url, {url: "<p>Shopping en ligne</p>"}, name="WISH (BOONDMANAGER)", alt_names=["BOONDMANAGER"])
+        self.assertEqual(level, Company.Reliability.A_VERIFIER)
+
+    def test_unreadable_site(self):
+        self.assertEqual(self._level("https://www.alten.fr/", {}), Company.Reliability.A_VERIFIER)
+
+
 class EnrichCompanyTests(TestCase):
     @mock.patch("companies.services.enrichment.find_website", return_value="")
     def test_passes_alt_names_to_find_website(self, find_website):
@@ -248,23 +297,80 @@ class EnrichCompanyTests(TestCase):
         enrichment.enrich_company(company)
         self.assertEqual(find_website.call_args.kwargs["alt_names"], ["ID3I"])
 
+    @mock.patch("companies.services.enrichment.website_reliability", return_value="probable")
+    @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
+    @mock.patch("companies.services.enrichment.find_website", return_value="https://www.trouve.fr/")
+    def test_reliability_of_found_website(self, _find, _fetch, reliability):
+        company = Company.objects.create(siren="1", name="Trouve")
+        enrichment.enrich_company(company)
+        company.refresh_from_db()
+        self.assertEqual(company.website_reliability, "probable")
+
+    @mock.patch("companies.services.enrichment.website_reliability", return_value="a_verifier")
+    @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
+    def test_reliability_filled_for_existing_site_without_level(self, _fetch, reliability):
+        # Fiches enregistrées avant ce champ : enrich_companies --all remplit leur fiabilité.
+        company = Company.objects.create(siren="1", name="A", website="https://a.fr/", website_checked=True)
+        enrichment.enrich_company(company)
+        self.assertEqual(company.website_reliability, "a_verifier")
+
+    @mock.patch("companies.services.enrichment.website_reliability")
+    @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
+    def test_keeps_existing_level(self, _fetch, reliability):
+        # Site saisi à la main (fiable) : une relecture ne le déclasse pas.
+        company = Company.objects.create(
+            siren="1", name="A", website="https://a.fr/", website_checked=True, website_reliability="fiable"
+        )
+        enrichment.enrich_company(company)
+        reliability.assert_not_called()
+        self.assertEqual(company.website_reliability, "fiable")
+
+    @mock.patch("companies.services.enrichment.website_reliability", return_value="fiable")
     @mock.patch("companies.services.websearch.search_website", return_value="https://www.id3i.fr/")
     @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
     @mock.patch("companies.services.enrichment.find_website", return_value="")
-    def test_web_search_when_guessing_fails(self, _find, _fetch, search):
+    def test_web_search_when_guessing_fails(self, _find, _fetch, search, _reliability):
         company = Company.objects.create(siren="1", name="Ingenierie et developpements")
         enrichment.enrich_company(company, web_search=True)
         search.assert_called_once()
         self.assertEqual(company.website, "https://www.id3i.fr/")
 
+    @mock.patch("companies.services.enrichment.website_reliability", return_value="fiable")
     @mock.patch("companies.services.websearch.search_website")
     @mock.patch("companies.services.enrichment.fetch_site_text", return_value="")
     @mock.patch("companies.services.enrichment.find_website", return_value="https://www.trouve.fr/")
-    def test_no_web_search_when_guessing_works_or_not_asked(self, find, _fetch, search):
+    def test_no_web_search_when_guessing_works_or_not_asked(self, find, _fetch, search, _reliability):
         enrichment.enrich_company(Company.objects.create(siren="1", name="A"), web_search=True)
         find.return_value = ""
         enrichment.enrich_company(Company.objects.create(siren="2", name="B"))
         search.assert_not_called()
+
+
+class CompanyAdminTests(TestCase):
+    def _save(self, company, changed):
+        from django.contrib.admin.sites import site
+
+        model_admin = site._registry[Company]
+        model_admin.save_model(mock.Mock(), company, mock.Mock(changed_data=changed), change=True)
+        company.refresh_from_db()
+
+    def test_manual_website_is_reliable(self):
+        company = Company.objects.create(siren="1", name="A", website_reliability="a_verifier")
+        company.website = "https://www.boondmanager.com/"
+        self._save(company, ["website"])
+        self.assertEqual(company.website_reliability, "fiable")
+
+    def test_cleared_website_has_no_level(self):
+        company = Company.objects.create(siren="1", name="A", website="https://a.fr/", website_reliability="probable")
+        company.website = ""
+        self._save(company, ["website"])
+        self.assertEqual(company.website_reliability, "")
+
+    def test_other_changes_keep_level(self):
+        company = Company.objects.create(siren="1", name="A", website="https://a.fr/", website_reliability="probable")
+        company.commune = "BREST"
+        self._save(company, ["commune"])
+        self.assertEqual(company.website_reliability, "probable")
 
 
 class EnrichCommandTests(TestCase):

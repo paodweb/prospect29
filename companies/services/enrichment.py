@@ -160,6 +160,43 @@ def _page_text_without_domain(html, url):
     return re.sub(rf"(?<!\S){re.escape(domain)}(?!\S)", " ", page)
 
 
+# Mots trop courants pour identifier une entreprise à eux seuls (après passage en minuscules sans accents).
+GENERIC_WORDS = {
+    "compagnie", "cie", "societe", "ste", "entreprise", "groupe", "group", "france", "francaise",
+    "services", "service", "technologies", "technology", "technologie", "solutions", "solution",
+    "informatique", "informatiques", "conseil", "conseils", "consulting", "digital", "numerique",
+    "systemes", "systems", "ingenierie", "engineering", "international", "industrie", "industries",
+    "management", "integration", "innovation", "data", "cloud", "web", "net", "online", "the", "les",
+    "des", "et", "de", "du", "and", "bretagne", "ouest", "brest", "quimper",
+}
+
+
+def _distinctive_word(name):
+    """Premier mot du nom qui identifie l'entreprise (« IBM » dans « COMPAGNIE IBM FRANCE »)."""
+    for word in _ascii_slug(_without_parentheses(name), " ").split():
+        if len(word) >= 3 and word not in GENERIC_WORDS:
+            return word
+    return None
+
+
+def _domain_matches(url, names):
+    """Vrai si le nom de domaine contient le mot distinctif de l'un des noms.
+
+    Les grands groupes ne citent pas leur nom légal exact (« CAPGEMINI TECHNOLOGY SERVICES »)
+    sur leur site, mais leur domaine porte leur marque (capgemini.com).
+    """
+    host = urlparse(url).netloc.lower().removeprefix("www.")
+    parts = [part for label in host.split(".")[:-1] for part in label.split("-")]  # sans l'extension
+    for name in names:
+        word = _distinctive_word(name)
+        if not word:
+            continue
+        # Mot court : il doit former une partie entière du domaine (« abc » ≠ « abcdef »).
+        if any(part == word or (len(word) >= 5 and word in part) for part in parts):
+            return True
+    return False
+
+
 def find_website(name, session=None, alt_names=()):
     """Teste les domaines devinés ; valide si la page mentionne le nom ou un autre nom de l'entreprise."""
     session = session or _session()
@@ -220,12 +257,30 @@ def fetch_site_text(url, session=None, max_pages=4, max_chars=8000, delay=1.0):
     return "\n\n".join(texts)[:max_chars]
 
 
+def website_reliability(url, names, session):
+    """Fiabilité d'un site : fiable (la page cite le nom), probable (le domaine porte la marque), à vérifier."""
+    from ..models import Company
+
+    try:
+        resp = session.get(url, timeout=TIMEOUT, allow_redirects=True)
+    except (requests.RequestException, LocationParseError):
+        return Company.Reliability.A_VERIFIER
+    if resp.status_code != 200 or "html" not in resp.headers.get("Content-Type", ""):
+        return Company.Reliability.A_VERIFIER
+    if _page_mentions(_page_text_without_domain(resp.text, resp.url), names):
+        return Company.Reliability.FIABLE
+    if _domain_matches(resp.url, names):
+        return Company.Reliability.PROBABLE
+    return Company.Reliability.A_VERIFIER
+
+
 def enrich_company(company, web_search=False):
     """Trouve le site (si besoin), lit son contenu, détecte les technologies.
 
     web_search=True : si la devinette échoue, demande au LLM de chercher le site sur le web (payant).
     """
     session = _session()
+    found_now = False
     if not company.website and not company.website_checked:
         company.website = find_website(company.name, session, alt_names=company.alt_names)
         if not company.website and web_search:
@@ -233,6 +288,16 @@ def enrich_company(company, web_search=False):
 
             company.website = websearch.search_website(company, session)
         company.website_checked = True
+        found_now = bool(company.website)
+
+    # Fiabilité : calculée pour un site qui vient d'être trouvé, ou pour une fiche qui n'en a pas
+    # encore. Un niveau déjà connu (dont « fiable » pour un site saisi à la main) est conservé.
+    if not company.website:
+        company.website_reliability = ""
+    elif found_now or not company.website_reliability:
+        company.website_reliability = website_reliability(
+            company.website, [company.name, *company.alt_names], session
+        )
 
     if company.website:
         try:
